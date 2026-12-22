@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>R10 Live View</title>
+<link rel="manifest" href="manifest.json">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff;font:16px system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;object-fit:contain}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center}
+#ui[hidden]{display:none}
+button{font:inherit;padding:16px 28px;border:0;border-radius:8px;background:#fff;color:#000}
+</style>
+<canvas id="view"></canvas>
+<div id="ui"><button id="go">Connect camera</button><div id="msg">Plug in the R10 with USB-C and turn it on.</div></div>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('view'), ctx = canvas.getContext('2d');
+const OK = 0x2001, sleep = ms => new Promise(r => setTimeout(r, ms));
+let dev, epIn, epOut, tid, running = false;
+
+// PTP container: length, type, code, transaction id, 32-bit values
+async function send(type, code, id, words) {
+  const v = new DataView(new ArrayBuffer(12 + words.length * 4));
+  v.setUint32(0, v.byteLength, true);
+  v.setUint16(4, type, true);
+  v.setUint16(6, code, true);
+  v.setUint32(8, id, true);
+  words.forEach((w, i) => v.setUint32(12 + i * 4, w, true));
+  const r = await dev.transferOut(epOut, v.buffer);
+  if (r.status !== 'ok') throw new Error('USB write failed');
+}
+async function chunk() {
+  const r = await dev.transferIn(epIn, 65536);
+  if (r.status !== 'ok') throw new Error('USB read failed');
+  return new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+}
+async function read() {
+  let c;
+  do c = await chunk(); while (!c.length);
+  const head = new DataView(c.buffer, c.byteOffset, c.length);
+  const buf = new Uint8Array(head.getUint32(0, true));
+  const type = head.getUint16(4, true), code = head.getUint16(6, true);
+  let got = 0;
+  for (;;) {
+    const part = c.subarray(0, buf.length - got);
+    buf.set(part, got);
+    got += part.length;
+    if (got >= buf.length) break;
+    c = await chunk();
+  }
+  return { type, code, body: buf.subarray(12) };
+}
+async function cmd(code, params = [], data) {
+  const id = tid++;
+  await send(1, code, id, params);
+  if (data) await send(2, code, id, data);
+  let r = await read(), body;
+  if (r.type === 2) { body = r.body; r = await read(); }
+  return { rc: r.code, body };
+}
+async function must(code, params, data) {
+  const { rc } = await cmd(code, params, data);
+  if (rc !== OK) throw new Error(`Camera refused 0x${code.toString(16)} (answer 0x${rc.toString(16)})`);
+}
+const setProp = (prop, value) => [0x9110, [], [12, prop, value]];
+
+function findJpeg(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.length);
+  for (let o = 0; o + 10 <= b.length;) {
+    const len = v.getUint32(o, true);
+    if (len < 8) break;
+    if (b[o + 8] === 0xFF && b[o + 9] === 0xD8) return b.subarray(o + 8, o + len);
+    o += len;
+  }
+}
+
+async function start() {
+  dev = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x04a9 }] });
+  $('msg').textContent = 'Starting live view…';
+  await dev.open();
+  if (!dev.configuration) await dev.selectConfiguration(1);
+  const intf = dev.configuration.interfaces.find(i => i.alternate.interfaceClass === 6);
+  if (!intf) throw new Error('No remote-control interface. Check the camera USB setting.');
+  await dev.claimInterface(intf.interfaceNumber);
+  const ep = dir => intf.alternate.endpoints.find(e => e.type === 'bulk' && e.direction === dir).endpointNumber;
+  epIn = ep('in'); epOut = ep('out');
+
+  tid = 0;
+  const { rc } = await cmd(0x1002, [1]);                  // open session
+  if (rc !== OK && rc !== 0x201E) throw new Error('Could not open a camera session');
+  await must(0x9114, [1]);                                // remote mode
+  await must(0x9115, [1]);                                // event mode
+  await cmd(0x9116);                                      // drain events
+  await cmd(...setProp(0xD1B1, 1));                       // live view on
+  await must(...setProp(0xD1B0, 2));                      // send it over USB
+  running = true;
+  keepAwake();
+
+  for (let n = 1; running; n++) {
+    const { rc, body } = await cmd(0x9153, [0x00200000, 0, 0]);
+    const jpg = rc === OK && body && findJpeg(body);
+    if (jpg) {
+      const img = await createImageBitmap(new Blob([jpg], { type: 'image/jpeg' }));
+      if (canvas.width !== img.width || canvas.height !== img.height) {
+        canvas.width = img.width; canvas.height = img.height;
+      }
+      ctx.drawImage(img, 0, 0);
+      img.close();
+      $('ui').hidden = true;
+    } else await sleep(30);
+    if (n % 15 === 0) await cmd(0x9116);
+    if (n % 300 === 0) await cmd(0x911D);                 // keep camera on
+  }
+}
+
+function stop(text) {
+  running = false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  $('ui').hidden = false;
+  $('go').disabled = false;
+  $('msg').textContent = text;
+  if (dev?.opened) dev.close().catch(() => {});
+}
+function keepAwake() { navigator.wakeLock?.request('screen').catch(() => {}); }
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try { await start(); }
+  catch (e) { stop(e.message + ' Unplug the cable, plug it back in and try again.'); }
+};
+canvas.onclick = () => document.documentElement.requestFullscreen?.();
+document.addEventListener('visibilitychange', () => { if (running && !document.hidden) keepAwake(); });
+
+if (!navigator.usb) {
+  $('go').disabled = true;
+  $('msg').textContent = 'Open this page in Chrome on Android, from an https:// address.';
+} else {
+  navigator.usb.ondisconnect = () => stop('Camera disconnected.');
+}
+navigator.serviceWorker?.register('sw.js').catch(() => {});
+</script>
+</html>
